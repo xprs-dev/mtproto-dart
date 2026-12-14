@@ -70,6 +70,61 @@ class TgClient {
 
   Stream<t.TlObject> get updates => _updates.stream;
 
+  bool _listening = false;
+  bool _closing = false;
+  Timer? _keepAlive, _redial;
+  int _redialFails = 0;
+
+  /// Called after the connection came back, so updates can catch up.
+  void Function()? onReconnected;
+
+  /// Keeps a connection open for pushed updates: a ping once a minute with
+  /// a disconnect delay (the server closes it if we vanish), and a redial
+  /// with backoff when it drops. Off again with [stopListening].
+  Future<void> listen() async {
+    _listening = true;
+    await _open();
+    _armKeepAlive();
+  }
+
+  void stopListening() {
+    _listening = false;
+    _keepAlive?.cancel();
+    _redial?.cancel();
+  }
+
+  void _armKeepAlive() {
+    _keepAlive?.cancel();
+    if (!_listening) return;
+    // A minute pass, only while listening (architecture.md 3, 8.31).
+    _keepAlive = Timer(const Duration(minutes: 1), () async {
+      try {
+        await _session?.invoke(t.PingDelayDisconnect(
+            pingId: DateTime.now().millisecondsSinceEpoch, disconnectDelay: 75));
+      } catch (_) {}
+      _armKeepAlive();
+    });
+  }
+
+  void _onDropped() {
+    _session = null;
+    _keepAlive?.cancel();
+    if (!_listening || _closing) return;
+    final wait = Duration(seconds: [1, 2, 5, 15, 30, 60][_redialFails.clamp(0, 5)]);
+    _redial?.cancel();
+    _redial = Timer(wait, () async {
+      try {
+        await _open();
+        _redialFails = 0;
+        _armKeepAlive();
+        onReconnected?.call();
+      } catch (_) {
+        _redialFails++;
+        _onDropped();
+      }
+    });
+  }
+
   Future<MtSession> _open() async {
     final s = _session;
     if (s != null) return s;
@@ -77,7 +132,9 @@ class TgClient {
     final tr = await _connect(addr);
     final key = keys[dc] ??= await createAuthKey(tr, addr.keyDc);
     final session = MtSession(tr, key);
-    _updSub = session.updates.listen(_updates.add);
+    _updSub = session.updates.listen(_updates.add, onDone: () {
+      if (identical(_session, session)) _onDropped();
+    });
     _initDone = false;
     return _session = session;
   }
@@ -115,13 +172,16 @@ class TgClient {
   }
 
   Future<void> _switchTo(int newDc) async {
-    await _updSub?.cancel();
-    await _session?.close();
+    final old = _session;
     _session = null;
+    await _updSub?.cancel();
+    await old?.close();
     dc = newDc;
   }
 
   Future<void> close() async {
+    _closing = true;
+    stopListening();
     await _updSub?.cancel();
     await _session?.close();
     _session = null;

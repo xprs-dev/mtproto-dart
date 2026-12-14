@@ -12,6 +12,7 @@ import 'package:mtproto/src/auth_key.dart';
 import 'package:mtproto/src/client.dart';
 import 'package:mtproto/src/session.dart';
 import 'package:mtproto/src/transport_io.dart';
+import 'package:mtproto/src/updates.dart';
 import 'package:t/t.dart' as t;
 
 final _dir = '${Platform.environment['HOME']}/.config/xprs-telegram';
@@ -76,37 +77,34 @@ Future<void> main(List<String> args) async {
             randomId: DateTime.now().microsecondsSinceEpoch));
         stdout.writeln('sent to Saved Messages in ${sw.elapsedMilliseconds} ms');
       case 'listen':
-        // Prints what arrives in Saved Messages; other chats only counted.
+        // Prints what arrives in Saved Messages (also what came while we
+        // were away, from the saved position); other chats only counted.
         final me = ((await c.call(t.UsersGetUsers(id: [t.InputUserSelf()])))
                 as t.Vector).items.first as t.User;
         var others = 0;
-        void onMsg(t.TlObject m) {
-          if (m is! t.Message) return;
-          final peer = m.peerId;
-          if (peer is t.PeerUser && peer.userId == me.id) {
-            stdout.writeln('${DateTime.now().toIso8601String().substring(11, 19)} '
-                'Saved Messages: ${m.message}');
-          } else {
-            others++;
+        final keeper = UpdateKeeper(c.call,
+            state: UpdatesStateValue.fromJson(saved['upd'] as Map?),
+            onState: (s) => saved['upd'] = s.toJson());
+        keeper.updates.listen((x) {
+          final m = x is t.UpdateNewMessage ? x.message : null;
+          if (m is t.Message) {
+            final peer = m.peerId;
+            if (peer is t.PeerUser && peer.userId == me.id) {
+              stdout.writeln('${DateTime.now().toIso8601String().substring(11, 19)} '
+                  'Saved Messages #${m.id}: ${m.message}');
+              return;
+            }
           }
-        }
-        c.updates.listen((u) {
-          final list = u is t.Updates
-              ? u.updates
-              : u is t.UpdatesCombined
-                  ? u.updates
-                  : u is t.UpdateShort
-                      ? [u.update]
-                      : <t.TlObject>[];
-          for (final x in list) {
-            if (x is t.UpdateNewMessage) onMsg(x.message);
-          }
-          if (u is t.UpdateShortMessage) others++;
+          if (x is t.UpdateNewMessage || x is t.UpdateShortMessage) others++;
         });
-        await c.call(t.UpdatesGetState());
-        stdout.writeln('listening for ${args[1]} s');
+        c.updates.listen(keeper.feed);
+        c.onReconnected = keeper.catchUp;
+        await c.listen();
+        await keeper.start();
+        stdout.writeln('listening for ${args[1]} s from pts ${keeper.state!.pts}');
         await Future<void>.delayed(Duration(seconds: int.parse(args[1])));
-        stdout.writeln('done; $others message(s) in other chats (not shown)');
+        stdout.writeln('done at pts ${keeper.state!.pts}; '
+            '$others message(s) in other chats (not shown)');
       case 'me':
         final r = await c.call(t.UsersGetUsers(id: [t.InputUserSelf()]));
         final u = (r as t.Vector).items.first as t.User;
