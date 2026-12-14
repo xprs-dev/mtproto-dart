@@ -1,0 +1,20 @@
+name: mtproto
+description: >-
+  A small MTProto 2.0 client for Telegram user accounts, written in Dart:
+  transport, session key, login, messages and files. The message format comes
+  from package:t (generated from Telegram's public schema).
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.5.0
+
+dependencies:
+  t: 237.0.0                # Telegram's TL schema as Dart (layer 237); pinned: layers change the wire
+  crypto: ^3.0.3            # SHA-1 / SHA-256
+  pointycastle: ^3.9.1      # the AES block for AES-256-IGE
+  archive: ^4.0.0           # gzip_packed answers (pure Dart)
+
+dev_dependencies:
+  test: ^1.25.0
+  lints: ^5.0.0
