@@ -3,7 +3,7 @@ library;
 
 export 'src/account.dart' show TgAccount, TgMessage;
 export 'src/auth.dart'
-    show TgAuth, LoginStep, NeedCode, NeedPassword, NeedSignUp, NeedQrScan, LoggedIn;
+    show TgAuth, LoginStep, NeedCode, NeedPassword, NeedSignUp, NeedQrScan, LoggedIn, isLoginTokenUpdate;
 export 'src/auth_key.dart' show AuthKey, AuthKeyError, createAuthKey;
 export 'src/client.dart'
     show AppInfo, DcAddress, TgClient, Connector, productionDcs, testDcs;

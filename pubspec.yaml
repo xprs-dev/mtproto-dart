@@ -13,7 +13,7 @@ dependencies:
   t: 237.0.0                # Telegram's TL schema as Dart (layer 237); pinned: layers change the wire
   crypto: ^3.0.3            # SHA-1 / SHA-256
   pointycastle: ^3.9.1      # the AES block for AES-256-IGE
-  archive: ^4.0.0           # gzip_packed answers (pure Dart)
+  archive: '>=3.6.1 <5.0.0'           # gzip_packed answers (pure Dart)
 
 dev_dependencies:
   test: ^1.25.0

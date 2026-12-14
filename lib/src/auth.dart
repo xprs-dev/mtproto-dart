@@ -42,6 +42,9 @@ class NeedQrScan extends LoginStep {
   String get url => 'tg://login?token=${base64Url.encode(token).replaceAll('=', '')}';
 }
 
+/// Telegram's word that a QR code was scanned: ask [TgAuth.qrLogin] again.
+bool isLoginTokenUpdate(Object u) => u is t.UpdateLoginToken;
+
 class TgAuth {
   TgAuth(this.c);
   final TgClient c;
