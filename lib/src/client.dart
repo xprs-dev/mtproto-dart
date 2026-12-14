@@ -55,6 +55,7 @@ class TgClient {
 
   final AppInfo app;
   final Connector _connect;
+  Connector get connector => _connect;
   final Map<int, DcAddress> dcs;
 
   /// The data centre this client talks to (the account's home once known).
@@ -170,6 +171,9 @@ class TgClient {
       }
     }
   }
+
+  /// Talk to another data centre from now on (a login that moved).
+  Future<void> moveTo(int newDc) => _switchTo(newDc);
 
   Future<void> _switchTo(int newDc) async {
     final old = _session;

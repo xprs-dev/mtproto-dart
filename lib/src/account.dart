@@ -1,0 +1,332 @@
+// A logged-in Telegram account: who is who, the contact and chat lists,
+// sending, profile photos, and every new message as one plain event. The
+// owner persists [state] (session keys, update position, peers) where it
+// keeps secrets; nothing here touches a disk.
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:t/t.dart' as t;
+
+import 'auth_key.dart';
+import 'client.dart';
+import 'crypto.dart';
+import 'peers.dart';
+import 'session.dart';
+import 'updates.dart';
+import 'wire.dart';
+
+/// One message, as XPRS needs it.
+class TgMessage {
+  TgMessage({
+    required this.chat,
+    required this.from,
+    required this.id,
+    required this.date,
+    required this.text,
+    required this.out,
+    this.replyTo,
+    this.media,
+  });
+
+  /// The conversation: `u<id>` (a direct chat, Saved Messages when it is us),
+  /// `c<id>` or `ch<id>` (a group or channel).
+  final String chat;
+
+  /// Who wrote: `u<id>`, or the chat itself for a channel post.
+  final String from;
+  final int id;
+  final DateTime date;
+  final String text;
+  final bool out;
+  final int? replyTo;
+
+  /// 'photo', 'document', ... when the message carries media.
+  final String? media;
+}
+
+class TgAccount {
+  TgAccount(this.c, {Map<String, Object?>? state}) {
+    final s = state ?? const {};
+    final home = s['home'];
+    if (home is Map && s['dc'] is int) {
+      c.dc = s['dc'] as int;
+      c.keys[c.dc] = AuthKey(_unhex(home['key'] as String), home['salt'] as int, 0);
+    }
+    final ps = s['peers'];
+    if (ps is List) peers.loadJson(ps);
+    final dcKeys = s['dcKeys'];
+    if (dcKeys is Map) {
+      for (final e in dcKeys.entries) {
+        final v = e.value as Map;
+        _dcKeys[int.parse('${e.key}')] =
+            AuthKey(_unhex(v['key'] as String), v['salt'] as int, 0);
+      }
+    }
+    _keeper = UpdateKeeper(c.call,
+        state: UpdatesStateValue.fromJson(s['upd'] as Map?),
+        onState: (_) => _changed());
+    _keeper.peers.listen((p) => peers.learn(p.$1, p.$2));
+    _keeper.updates.listen(_onUpdate);
+    c.updates.listen(_keeper.feed);
+    c.onReconnected = _keeper.catchUp;
+  }
+
+  final TgClient c;
+  final PeerCache peers = PeerCache();
+  late final UpdateKeeper _keeper;
+  final _messages = StreamController<TgMessage>.broadcast();
+  final Map<int, AuthKey> _dcKeys = {};
+  final Map<int, TgClient> _media = {};
+  int? selfId;
+
+  /// Called when [state] changed and should be saved.
+  void Function()? onStateChanged;
+
+  /// Every new message, in order, from the push and from catching up.
+  Stream<TgMessage> get messages => _messages.stream;
+
+  /// What to save: session keys (secret), update position, peers.
+  Map<String, Object?> get state => {
+        'dc': c.dc,
+        if (c.keys[c.dc] case final k?)
+          'home': {'key': _hex(k.key), 'salt': k.salt},
+        'upd': _keeper.state?.toJson(),
+        'peers': peers.toJson(),
+        'dcKeys': {
+          for (final e in _dcKeys.entries)
+            '${e.key}': {'key': _hex(e.value.key), 'salt': e.value.salt}
+        },
+      };
+
+  void _changed() => onStateChanged?.call();
+
+  /// Who we are; also learns our own peer.
+  Future<t.User> me() async {
+    final r = await c.call(t.UsersGetUsers(id: [t.InputUserSelf()]));
+    final u = (r as t.Vector).items.first as t.User;
+    peers.learn([u], const []);
+    selfId = u.id;
+    return u;
+  }
+
+  /// Starts live updates: catch up from the saved position, then the push.
+  Future<void> start() async {
+    await me();
+    await c.listen();
+    await _keeper.start();
+    _changed();
+  }
+
+  /// The contact list (learned into [peers]).
+  Future<List<TgPeer>> contacts() async {
+    final r = await c.call(t.ContactsGetContacts(hash: 0));
+    if (r is t.ContactsContacts) {
+      peers.learn(r.users, const []);
+      _changed();
+    }
+    return [for (final p in peers.all) if (p.isContact && !p.isSelf) p];
+  }
+
+  /// The most recent chats, newest first, with their last message.
+  Future<List<(TgPeer, TgMessage?)>> dialogs({int limit = 100}) async {
+    final r = await c.call(t.MessagesGetDialogs(
+        excludePinned: false,
+        offsetDate: DateTime.fromMillisecondsSinceEpoch(0),
+        offsetId: 0,
+        offsetPeer: t.InputPeerEmpty(),
+        limit: limit,
+        hash: 0));
+    final d = r as dynamic;
+    peers.learn(List<Object?>.from(d.users as List), List<Object?>.from(d.chats as List));
+    final last = <String, TgMessage>{};
+    for (final m in d.messages as List) {
+      final tm = _toMessage(m as t.TlObject);
+      if (tm != null) last[tm.chat] = tm;
+    }
+    _changed();
+    final out = <(TgPeer, TgMessage?)>[];
+    for (final dl in d.dialogs as List) {
+      if (dl is! t.Dialog) continue;
+      final p = peers[PeerCache.keyOf(dl.peer)];
+      if (p != null) out.add((p, last[p.key]));
+    }
+    return out;
+  }
+
+  /// The last [limit] messages of a chat, oldest first.
+  Future<List<TgMessage>> history(String chat, {int limit = 30}) async {
+    final p = peers[chat] ?? (throw StateError('unknown chat $chat'));
+    final r = await c.call(t.MessagesGetHistory(
+        peer: p.input,
+        offsetId: 0,
+        offsetDate: DateTime.fromMillisecondsSinceEpoch(0),
+        addOffset: 0,
+        limit: limit,
+        maxId: 0,
+        minId: 0,
+        hash: 0));
+    final d = r as dynamic;
+    peers.learn(List<Object?>.from(d.users as List), List<Object?>.from(d.chats as List));
+    return [
+      for (final m in (d.messages as List).reversed)
+        if (_toMessage(m as t.TlObject) case final tm?) tm
+    ];
+  }
+
+  /// Sends text to a chat; returns the new message's id when Telegram says.
+  Future<int?> send(String chat, String text, {int? replyTo}) async {
+    final p = peers[chat] ?? (throw StateError('unknown chat $chat'));
+    final r = await c.call(t.MessagesSendMessage(
+        noWebpage: false,
+        silent: false,
+        background: false,
+        clearDraft: true,
+        noforwards: false,
+        updateStickersetsOrder: false,
+        invertMedia: false,
+        allowPaidFloodskip: false,
+        peer: p.input,
+        replyTo: replyTo == null ? null : t.InputReplyToMessage(replyToMsgId: replyTo),
+        message: text,
+        randomId: rd64(randomBytes(8), 0)));
+    if (r is t.UpdateShortSentMessage) return r.id;
+    if (r is t.Updates || r is t.UpdatesCombined) {
+      final d = r as dynamic;
+      peers.learn(List<Object?>.from(d.users as List), List<Object?>.from(d.chats as List));
+      for (final u in d.updates as List) {
+        if (u is t.UpdateMessageID) return u.id;
+      }
+    }
+    return null;
+  }
+
+  /// Marks a chat read up to [maxId].
+  Future<void> markRead(String chat, int maxId) async {
+    final p = peers[chat];
+    if (p == null) return;
+    if (p.kind == PeerKind.channel) {
+      await c.call(t.ChannelsReadHistory(
+          channel: t.InputChannel(channelId: p.id, accessHash: p.accessHash),
+          maxId: maxId));
+    } else {
+      await c.call(t.MessagesReadHistory(peer: p.input, maxId: maxId));
+    }
+  }
+
+  /// The small profile photo of a peer (JPEG), or null when it has none.
+  Future<Uint8List?> photo(String key) async {
+    final p = peers[key];
+    final id = p?.photoId, dc = p?.photoDc;
+    if (p == null || id == null || dc == null) return null;
+    final loc = t.InputPeerPhotoFileLocation(big: false, peer: p.input, photoId: id);
+    final out = BytesBuilder(copy: false);
+    for (var offset = 0;; offset += 512 * 1024) {
+      final r = await _callOn(dc, t.UploadGetFile(
+          precise: false, cdnSupported: false, location: loc,
+          offset: offset, limit: 512 * 1024));
+      if (r is! t.UploadFile) return null;
+      out.add(r.bytes);
+      if (r.bytes.length < 512 * 1024) break;
+    }
+    return out.toBytes();
+  }
+
+  /// A call on another data centre (files live where they were stored):
+  /// a connection there, authorized once with an exported authorization.
+  Future<Object> _callOn(int dc, t.TlMethod m) async {
+    if (dc == c.dc) return c.call(m);
+    var other = _media[dc];
+    if (other == null) {
+      other = TgClient(c.app, c.connector, dcs: c.dcs, homeDc: dc);
+      final known = _dcKeys[dc];
+      if (known != null) {
+        other.keys[dc] = known;
+      } else {
+        final ex = await c.call(t.AuthExportAuthorization(dcId: dc))
+            as t.AuthExportedAuthorization;
+        await other.call(t.AuthImportAuthorization(id: ex.id, bytes: ex.bytes));
+        _dcKeys[dc] = other.keys[dc]!;
+        _changed();
+      }
+      _media[dc] = other;
+    }
+    try {
+      return await other.call(m);
+    } on RpcError catch (e) {
+      if (e.message != 'AUTH_KEY_UNREGISTERED') rethrow;
+      _dcKeys.remove(dc);
+      _media.remove(dc);
+      await other.close();
+      return _callOn(dc, m);
+    }
+  }
+
+  void _onUpdate(t.TlObject u) {
+    TgMessage? m;
+    if (u is t.UpdateNewMessage) {
+      m = _toMessage(u.message);
+    } else if (u is t.UpdateNewChannelMessage) {
+      m = _toMessage(u.message);
+    } else if (u is t.UpdateShortMessage) {
+      m = TgMessage(
+          chat: 'u${u.userId}',
+          from: u.out ? 'u${selfId ?? 0}' : 'u${u.userId}',
+          id: u.id,
+          date: u.date,
+          text: u.message,
+          out: u.out,
+          replyTo: _replyId(u.replyTo));
+    } else if (u is t.UpdateShortChatMessage) {
+      m = TgMessage(
+          chat: 'c${u.chatId}',
+          from: 'u${u.fromId}',
+          id: u.id,
+          date: u.date,
+          text: u.message,
+          out: u.out,
+          replyTo: _replyId(u.replyTo));
+    }
+    if (m != null) _messages.add(m);
+  }
+
+  TgMessage? _toMessage(t.TlObject o) {
+    if (o is! t.Message) return null;
+    final chat = PeerCache.keyOf(o.peerId);
+    final from = o.fromId != null
+        ? PeerCache.keyOf(o.fromId)
+        : (o.out ? 'u${selfId ?? 0}' : chat);
+    final media = o.media;
+    return TgMessage(
+        chat: chat,
+        from: from,
+        id: o.id,
+        date: o.date,
+        text: o.message,
+        out: o.out,
+        replyTo: _replyId(o.replyTo),
+        media: media == null || media is t.MessageMediaEmpty
+            ? null
+            : media is t.MessageMediaPhoto
+                ? 'photo'
+                : media is t.MessageMediaDocument
+                    ? 'document'
+                    : 'other');
+  }
+
+  static int? _replyId(Object? r) =>
+      r is t.MessageReplyHeader ? r.replyToMsgId : null;
+
+  Future<void> close() async {
+    for (final m in _media.values) {
+      await m.close();
+    }
+    _keeper.dispose();
+    await c.close();
+    await _messages.close();
+  }
+}
+
+String _hex(List<int> b) =>
+    b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+Uint8List _unhex(String s) => Uint8List.fromList(
+    [for (var i = 0; i < s.length; i += 2) int.parse(s.substring(i, i + 2), radix: 16)]);

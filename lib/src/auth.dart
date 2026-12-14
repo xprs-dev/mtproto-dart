@@ -1,6 +1,9 @@
 // Logging a user account in: phone, code (it arrives in the person's
 // Telegram app or by SMS), then the two-step password when the account has
 // one (core.telegram.org/api/auth).
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:t/t.dart' as t;
 
 import 'client.dart';
@@ -27,6 +30,16 @@ class NeedSignUp extends LoginStep {}
 class LoggedIn extends LoginStep {
   LoggedIn(this.user);
   final t.User user;
+}
+
+/// A QR login in progress: show [url] as a QR code; the person scans it in
+/// the Telegram app (Settings, Devices, Link Desktop Device). It expires at
+/// [expires]; ask [TgAuth.qrLogin] again for a fresh one.
+class NeedQrScan extends LoginStep {
+  NeedQrScan(this.token, this.expires);
+  final List<int> token;
+  final DateTime expires;
+  String get url => 'tg://login?token=${base64Url.encode(token).replaceAll('=', '')}';
 }
 
 class TgAuth {
@@ -102,4 +115,37 @@ class TgAuth {
         password: t.InputCheckPasswordSRP(srpId: ans.srpId, a: ans.a, m1: ans.m1)));
     return LoggedIn((r as t.AuthAuthorization).user as t.User);
   }
+
+  /// A QR login: a token to show, or logged in already when the person
+  /// scanned the last one (Telegram says so with an updateLoginToken, after
+  /// which this is asked again). A two-step password still applies.
+  Future<LoginStep> qrLogin({List<int> exceptIds = const []}) async {
+    try {
+      var r = await c.call(t.AuthExportLoginToken(
+          apiId: c.app.apiId, apiHash: c.app.apiHash, exceptIds: exceptIds));
+      if (r is t.AuthLoginTokenMigrateTo) {
+        await c.moveTo(r.dcId);
+        r = await c.call(t.AuthImportLoginToken(token: r.token));
+      }
+      if (r is t.AuthLoginToken) return NeedQrScan(r.token, r.expires);
+      if (r is t.AuthLoginTokenSuccess) {
+        final a = r.authorization;
+        if (a is t.AuthAuthorization) return LoggedIn(a.user as t.User);
+        return NeedSignUp();
+      }
+      throw StateError('unexpected answer ${r.runtimeType}');
+    } on RpcError catch (e) {
+      if (e.message != 'SESSION_PASSWORD_NEEDED') rethrow;
+      final pw = await c.call(t.AccountGetPassword()) as t.AccountPassword;
+      return NeedPassword(pw.hint);
+    }
+  }
+
+  /// Logged in elsewhere: approve another device's QR [token] (what the
+  /// Telegram app does when it scans one).
+  Future<void> acceptQr(List<int> token) =>
+      c.call(t.AuthAcceptLoginToken(token: Uint8List.fromList(token)));
+
+  /// Ends this device's session on the account.
+  Future<void> logOut() => c.call(t.AuthLogOut());
 }
