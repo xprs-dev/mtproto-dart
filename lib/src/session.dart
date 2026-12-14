@@ -35,6 +35,9 @@ class _Pending {
   _Pending(this.body, this.completer);
   final Uint8List body;
   final Completer<Object> completer;
+
+  /// Times the server asked for it again (salt, clock, sequence).
+  int resent = 0;
 }
 
 class MtSession {
@@ -198,7 +201,8 @@ class MtSession {
         pend?.completer.complete(tlRead(body));
         return;
       case 0xedab447b: // bad_server_salt: resend under the new salt
-        authKey.salt = rd64(body, 16);
+        // bad_msg_id:long bad_msg_seqno:int error_code:int new_server_salt:long
+        authKey.salt = rd64(body, 20);
         _resend(rd64(body, 4));
         return;
       case 0xa7eff811: // bad_msg_notification
@@ -248,6 +252,12 @@ class MtSession {
   void _resend(int oldId) {
     final pend = _pending.remove(oldId);
     if (pend == null) return;
+    // A server that keeps refusing the same call is not answered by sending
+    // it a sixth time.
+    if (++pend.resent > 5) {
+      pend.completer.completeError(StateError('refused by the server again'));
+      return;
+    }
     final id = _send(pend.body, content: true);
     _pending[id] = pend;
   }
