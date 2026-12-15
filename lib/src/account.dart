@@ -77,6 +77,7 @@ class TgAccount {
   final _messages = StreamController<TgMessage>.broadcast();
   final Map<int, AuthKey> _dcKeys = {};
   final Map<int, TgClient> _media = {};
+  final Set<String> _sentHere = {};
   int? selfId;
 
   /// Called when [state] changed and should be saved.
@@ -189,15 +190,23 @@ class TgAccount {
         replyTo: replyTo == null ? null : t.InputReplyToMessage(replyToMsgId: replyTo),
         message: text,
         randomId: rd64(randomBytes(8), 0)));
-    if (r is t.UpdateShortSentMessage) return r.id;
+    int? id;
+    if (r is t.UpdateShortSentMessage) id = r.id;
     if (r is t.Updates || r is t.UpdatesCombined) {
       final d = r as dynamic;
       peers.learn(List<Object?>.from(d.users as List), List<Object?>.from(d.chats as List));
       for (final u in d.updates as List) {
-        if (u is t.UpdateMessageID) return u.id;
+        if (u is t.UpdateMessageID) id = u.id;
       }
     }
-    return null;
+    // Our own message is not news to us: remember it, then let the update
+    // position move past it, so a later catch-up does not hand it back.
+    if (id != null) {
+      _sentHere.add('$chat/$id');
+      if (_sentHere.length > 512) _sentHere.remove(_sentHere.first);
+    }
+    if (r is t.TlObject) _keeper.feed(r);
+    return id;
   }
 
   /// Marks a chat read up to [maxId].
@@ -286,7 +295,7 @@ class TgAccount {
           out: u.out,
           replyTo: _replyId(u.replyTo));
     }
-    if (m != null) _messages.add(m);
+    if (m != null && !_sentHere.contains('${m.chat}/${m.id}')) _messages.add(m);
   }
 
   TgMessage? _toMessage(t.TlObject o) {
