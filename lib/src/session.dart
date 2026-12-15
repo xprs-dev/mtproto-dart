@@ -40,7 +40,37 @@ class _Pending {
   int resent = 0;
 }
 
+/// Opens a packet's body off the calling isolate (the host's long-lived
+/// worker): [MtSession.openBody] run elsewhere, with the same arguments.
+/// Null result: forged or damaged. Throws when it could not run; the
+/// session then opens the packet itself.
+typedef MtOpenOffThread = Future<Uint8List?> Function(Uint8List cipher,
+    Uint8List key, Uint8List iv, Uint8List checkKey, Uint8List msgKey);
+
 class MtSession {
+  /// Where big packets are opened (a file's parts, 512 KiB each): AES-IGE
+  /// and SHA-256 over one took a quarter second on a phone (TANK2), which
+  /// on the isolate that draws is a frozen screen. Unset: opened here.
+  /// Either way packets are handled in the order they came.
+  static MtOpenOffThread? openOffThread;
+
+  /// Packets this long and longer go to [openOffThread].
+  static int offThreadFrom = 32 * 1024;
+
+  /// A packet's body opened: AES-IGE with [key]/[iv], then MTProto 2.0's
+  /// check, SHA-256 of [checkKey] (auth key bytes 96..128) and the plain
+  /// text, whose middle 16 bytes must be [msgKey]. Pure, so a worker can
+  /// run it. Null when the check fails.
+  static Uint8List? openBody(Uint8List cipher, Uint8List key, Uint8List iv,
+      Uint8List checkKey, Uint8List msgKey) {
+    final plain = aesIge(cipher, key, iv, encrypt: false);
+    final check = sha256(concat([checkKey, plain])).sublist(8, 24);
+    for (var i = 0; i < 16; i++) {
+      if (check[i] != msgKey[i]) return null; // forged or damaged
+    }
+    return plain;
+  }
+
   MtSession(this._tr, this.authKey) {
     _sub = _tr.packets.listen(_onPacket,
         onError: (Object e) => _failAll(e), onDone: () => _failAll(StateError('closed')));
@@ -148,18 +178,41 @@ class MtSession {
     );
   }
 
+  /// Packets waiting for the ones before them to be opened elsewhere.
+  Future<void> _inOrder = Future<void>.value();
+  int _waiting = 0;
+
   void _onPacket(Uint8List p) {
     if (p.length < 24 || rd64(p, 0) != authKey.id) return;
-    final msgKey = Uint8List.sublistView(p, 8, 24);
+    final msgKey = Uint8List.fromList(Uint8List.sublistView(p, 8, 24));
     final (aesKey, aesIv) = _kdf(msgKey, 8);
-    final plain = aesIge(Uint8List.sublistView(p, 24), aesKey, aesIv,
-        encrypt: false);
-    final k = authKey.key;
-    final check =
-        sha256(concat([k.sublist(96, 128), plain])).sublist(8, 24);
-    for (var i = 0; i < 16; i++) {
-      if (check[i] != msgKey[i]) return; // forged or damaged: dropped
+    final cipher = Uint8List.sublistView(p, 24);
+    final checkKey = authKey.key.sublist(96, 128);
+    final off = openOffThread;
+    final far = off != null && p.length >= offThreadFrom;
+    if (!far && _waiting == 0) {
+      // Small, and nothing ahead of it: at once, here.
+      _opened(openBody(cipher, aesKey, aesIv, checkKey, msgKey));
+      return;
     }
+    _waiting++;
+    _inOrder = _inOrder.then((_) async {
+      Uint8List? plain;
+      if (far) {
+        try {
+          plain = await off(cipher, aesKey, aesIv, checkKey, msgKey);
+        } catch (_) {
+          plain = openBody(cipher, aesKey, aesIv, checkKey, msgKey);
+        }
+      } else {
+        plain = openBody(cipher, aesKey, aesIv, checkKey, msgKey);
+      }
+      _opened(plain);
+    }).whenComplete(() => _waiting--);
+  }
+
+  void _opened(Uint8List? plain) {
+    if (plain == null || plain.length < 32) return;
     if (rd64(plain, 8) != sessionId) return;
     final msgId = rd64(plain, 16);
     final seq = rd32(plain, 24);

@@ -31,6 +31,51 @@ class TgTopic {
   final int? emojiId;
 }
 
+/// A file a message carries: a photo (the size chosen for viewing on a
+/// screen) or a document (anything sent as a file: video, voice, sticker,
+/// PDF, ...). Fetch it with [TgAccount.download].
+class TgFile {
+  TgFile._(this.kind, this.id, this.size, this.name, this.mime, this.chat,
+      this.msg, this._dc, this._loc);
+
+  /// A file known by its description only, with nothing to fetch it by
+  /// (tests and previews of the shape).
+  TgFile.described(
+      {required this.kind,
+      required this.id,
+      this.size = 0,
+      this.name = '',
+      this.mime = '',
+      this.chat = '',
+      this.msg = 0})
+      : _dc = 0,
+        _loc = t.InputPhotoFileLocation(
+            id: 0, accessHash: 0, fileReference: Uint8List(0), thumbSize: '');
+
+  /// 'photo' or 'document'.
+  final String kind;
+
+  /// Telegram's id of the photo or document: the same file sent again has
+  /// the same id.
+  final int id;
+
+  /// Its length in bytes, as Telegram says (0 when it does not).
+  final int size;
+
+  /// The name it was sent with ('' for a photo or when it had none).
+  final String name;
+
+  /// Its MIME type ('image/jpeg' for a photo).
+  final String mime;
+
+  /// The message it came in, to ask again when its reference expired.
+  final String chat;
+  final int msg;
+
+  final int _dc;
+  final t.InputFileLocationBase _loc;
+}
+
 class TgMessage {
   TgMessage({
     required this.chat,
@@ -42,6 +87,7 @@ class TgMessage {
     this.replyTo,
     this.topic,
     this.media,
+    this.file,
   });
 
   /// The conversation: `u<id>` (a direct chat, Saved Messages when it is us),
@@ -62,6 +108,9 @@ class TgMessage {
 
   /// 'photo', 'document', ... when the message carries media.
   final String? media;
+
+  /// The photo or document it carries, when it can be fetched.
+  final TgFile? file;
 }
 
 class TgAccount {
@@ -360,7 +409,129 @@ class TgAccount {
                 ? 'photo'
                 : media is t.MessageMediaDocument
                     ? 'document'
-                    : 'other');
+                    : 'other',
+        file: _fileOf(chat, o.id, media));
+  }
+
+  /// The photo size kept for viewing: big enough for a phone's screen,
+  /// small enough to fetch with every message (Telegram's own choice too).
+  static const _photoSizes = ['y', 'x', 'm', 's'];
+
+  static TgFile? _fileOf(String chat, int msg, Object? media) {
+    if (media is t.MessageMediaPhoto) {
+      final ph = media.photo;
+      if (ph is! t.Photo) return null;
+      String? type;
+      var size = 0;
+      for (final want in _photoSizes) {
+        for (final z in ph.sizes) {
+          if (z is t.PhotoSize && z.type == want) {
+            type = want;
+            size = z.size;
+          } else if (z is t.PhotoSizeProgressive && z.type == want) {
+            type = want;
+            size = z.sizes.isEmpty ? 0 : z.sizes.last;
+          }
+        }
+        if (type != null) break;
+      }
+      if (type == null) return null;
+      return TgFile._('photo', ph.id, size, '', 'image/jpeg', chat, msg,
+          ph.dcId,
+          t.InputPhotoFileLocation(
+              id: ph.id,
+              accessHash: ph.accessHash,
+              fileReference: ph.fileReference,
+              thumbSize: type));
+    }
+    if (media is t.MessageMediaDocument) {
+      final d = media.document;
+      if (d is! t.Document) return null;
+      var name = '';
+      for (final a in d.attributes) {
+        if (a is t.DocumentAttributeFilename) name = a.fileName;
+      }
+      return TgFile._('document', d.id, d.size, name, d.mimeType, chat, msg,
+          d.dcId,
+          t.InputDocumentFileLocation(
+              id: d.id,
+              accessHash: d.accessHash,
+              fileReference: d.fileReference,
+              thumbSize: ''));
+    }
+    return null;
+  }
+
+  /// The bytes of [f], or null when it is longer than [max] or Telegram
+  /// will not give it. A reference that expired (an old message's) is asked
+  /// for again once, through the message it came in.
+  Future<Uint8List?> download(TgFile f, {int max = 16 * 1024 * 1024}) async {
+    if (f.size > max) return null;
+    try {
+      return await _download(f, max);
+    } on RpcError catch (e) {
+      if (!e.message.startsWith('FILE_REFERENCE')) rethrow;
+      final again = await _messageAgain(f.chat, f.msg);
+      final g = again?.file;
+      if (g == null) return null;
+      return _download(g, max);
+    }
+  }
+
+  Future<Uint8List?> _download(TgFile f, int max) async {
+    final out = BytesBuilder(copy: false);
+    final ok = await _stream(f, (b) async {
+      out.add(b);
+      return out.length <= max;
+    });
+    return ok ? out.toBytes() : null;
+  }
+
+  /// [f]'s bytes handed to [onPart] as they come (512 KiB at a time), so a
+  /// file of any size is never whole in memory. [onPart] answers false to
+  /// stop. True when the whole file was handed over. An expired reference
+  /// (an old message's) is asked for again once, then the file restarts.
+  Future<bool> downloadTo(
+      TgFile f, Future<bool> Function(Uint8List part) onPart) async {
+    try {
+      return await _stream(f, onPart);
+    } on RpcError catch (e) {
+      if (!e.message.startsWith('FILE_REFERENCE')) rethrow;
+      final g = (await _messageAgain(f.chat, f.msg))?.file;
+      if (g == null) return false;
+      return _stream(g, onPart);
+    }
+  }
+
+  Future<bool> _stream(
+      TgFile f, Future<bool> Function(Uint8List part) onPart) async {
+    const part = 512 * 1024;
+    for (var offset = 0;; offset += part) {
+      final r = await _callOn(f._dc, t.UploadGetFile(
+          precise: false, cdnSupported: false, location: f._loc,
+          offset: offset, limit: part));
+      if (r is! t.UploadFile) return false;
+      if (r.bytes.isNotEmpty && !await onPart(r.bytes)) return false;
+      if (r.bytes.length < part) return true;
+    }
+  }
+
+  /// One message read again (its file references are fresh then).
+  Future<TgMessage?> _messageAgain(String chat, int msg) async {
+    final p = peers[chat];
+    if (p == null) return null;
+    final ids = [t.InputMessageID(id: msg)];
+    final r = await c.call(p.kind == PeerKind.channel
+        ? t.ChannelsGetMessages(
+            channel: t.InputChannel(channelId: p.id, accessHash: p.accessHash),
+            id: ids)
+        : t.MessagesGetMessages(id: ids)) as dynamic;
+    peers.learn(List<Object?>.from(r.users as List), List<Object?>.from(r.chats as List));
+    for (final m in r.messages as List) {
+      final tm = _toMessage(m as t.TlObject);
+      if (tm != null && tm.id == msg) return tm;
+    }
+    return null;
   }
 
   /// What a message answers. In a topic every message points at the topic's
