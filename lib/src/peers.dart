@@ -13,6 +13,7 @@ class TgPeer {
       this.isSelf = false,
       this.isContact = false,
       this.isBot = false,
+      this.isForum = false,
       this.photoId,
       this.photoDc});
   final PeerKind kind;
@@ -25,6 +26,9 @@ class TgPeer {
   /// channel and for a user.
   bool isGroup;
   bool isSelf, isContact, isBot;
+
+  /// A group whose talk is split into topics (a forum supergroup).
+  bool isForum;
 
   /// The small profile photo, when there is one: its id and data centre.
   int? photoId, photoDc;
@@ -56,6 +60,7 @@ class TgPeer {
         if (isSelf) 's': true,
         if (isContact) 'c': true,
         if (isBot) 'b': true,
+        if (isForum) 'f': true,
         if (photoId != null) 'ph': photoId,
         if (photoDc != null) 'pd': photoDc,
       };
@@ -68,6 +73,7 @@ class TgPeer {
       isSelf: m['s'] == true,
       isContact: m['c'] == true,
       isBot: m['b'] == true,
+      isForum: m['f'] == true,
       photoId: m['ph'] as int?,
       photoDc: m['pd'] as int?);
 }
@@ -128,6 +134,7 @@ class PeerCache {
             c.title,
             username: c.username,
             isGroup: c.megagroup,
+            isForum: c.forum,
             photoId: photo is t.ChatPhoto ? photo.photoId : null,
             photoDc: photo is t.ChatPhoto ? photo.dcId : null);
       }
@@ -144,6 +151,7 @@ class PeerCache {
       a.accessHash != b.accessHash ||
       a.photoId != b.photoId ||
       a.isContact != b.isContact ||
+      a.isForum != b.isForum ||
       a.username != b.username;
 
   List<Map<String, Object?>> toJson() => [for (final p in all) p.toJson()];

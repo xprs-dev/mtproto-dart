@@ -25,6 +25,7 @@ class TgMessage {
     required this.text,
     required this.out,
     this.replyTo,
+    this.topic,
     this.media,
   });
 
@@ -39,6 +40,10 @@ class TgMessage {
   final String text;
   final bool out;
   final int? replyTo;
+
+  /// In a group split into topics: the topic's id (the id of the message
+  /// that opened it); null in the General topic and everywhere else.
+  final int? topic;
 
   /// 'photo', 'document', ... when the message carries media.
   final String? media;
@@ -175,7 +180,8 @@ class TgAccount {
   }
 
   /// Sends text to a chat; returns the new message's id when Telegram says.
-  Future<int?> send(String chat, String text, {int? replyTo}) async {
+  /// [topic]: in a group split into topics, the one it is said in.
+  Future<int?> send(String chat, String text, {int? replyTo, int? topic}) async {
     final p = peers[chat] ?? (throw StateError('unknown chat $chat'));
     final r = await c.call(t.MessagesSendMessage(
         noWebpage: false,
@@ -187,7 +193,11 @@ class TgAccount {
         invertMedia: false,
         allowPaidFloodskip: false,
         peer: p.input,
-        replyTo: replyTo == null ? null : t.InputReplyToMessage(replyToMsgId: replyTo),
+        replyTo: replyTo != null
+            ? t.InputReplyToMessage(replyToMsgId: replyTo, topMsgId: topic)
+            : topic != null
+                ? t.InputReplyToMessage(replyToMsgId: topic)
+                : null,
         message: text,
         randomId: rd64(randomBytes(8), 0)));
     int? id;
@@ -313,6 +323,7 @@ class TgAccount {
         text: o.message,
         out: o.out,
         replyTo: _replyId(o.replyTo),
+        topic: _topicOf(o.replyTo),
         media: media == null || media is t.MessageMediaEmpty
             ? null
             : media is t.MessageMediaPhoto
@@ -322,8 +333,36 @@ class TgAccount {
                     : 'other');
   }
 
-  static int? _replyId(Object? r) =>
-      r is t.MessageReplyHeader ? r.replyToMsgId : null;
+  /// What a message answers. In a topic every message points at the topic's
+  /// first message; that is where it was said, not an answer to it.
+  static int? _replyId(Object? r) {
+    if (r is! t.MessageReplyHeader) return null;
+    if (r.forumTopic && r.replyToTopId == null) return null;
+    return r.replyToMsgId;
+  }
+
+  static int? _topicOf(Object? r) {
+    if (r is! t.MessageReplyHeader || !r.forumTopic) return null;
+    return r.replyToTopId ?? r.replyToMsgId;
+  }
+
+  /// The topics of a group split into them: id to title.
+  Future<Map<int, String>> topics(String chat) async {
+    final p = peers[chat] ?? (throw StateError('unknown chat $chat'));
+    final r = await c.call(t.MessagesGetForumTopics(
+        peer: p.input,
+        offsetDate: DateTime.fromMillisecondsSinceEpoch(0),
+        offsetId: 0,
+        offsetTopic: 0,
+        limit: 100));
+    final out = <int, String>{};
+    if (r is t.MessagesForumTopics) {
+      for (final x in r.topics) {
+        if (x is t.ForumTopic) out[x.id] = x.title;
+      }
+    }
+    return out;
+  }
 
   Future<void> close() async {
     for (final m in _media.values) {
