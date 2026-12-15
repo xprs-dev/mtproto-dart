@@ -1,7 +1,7 @@
 /// A small MTProto 2.0 client for Telegram user accounts.
 library;
 
-export 'src/account.dart' show TgAccount, TgMessage;
+export 'src/account.dart' show TgAccount, TgMessage, TgTopic;
 export 'src/auth.dart'
     show TgAuth, LoginStep, NeedCode, NeedPassword, NeedSignUp, NeedQrScan, LoggedIn, isLoginTokenUpdate;
 export 'src/auth_key.dart' show AuthKey, AuthKeyError, createAuthKey;

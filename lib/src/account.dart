@@ -16,6 +16,21 @@ import 'updates.dart';
 import 'wire.dart';
 
 /// One message, as XPRS needs it.
+/// One topic of a group split into topics.
+class TgTopic {
+  const TgTopic(this.id, this.title, this.color, this.emojiId);
+
+  /// The id of the message that opened it; 1 is the General topic.
+  final int id;
+  final String title;
+
+  /// Its colour as 0xRRGGBB, drawn when it has no [emojiId].
+  final int color;
+
+  /// The custom emoji it wears as its icon, if one was chosen.
+  final int? emojiId;
+}
+
 class TgMessage {
   TgMessage({
     required this.chat,
@@ -160,12 +175,13 @@ class TgAccount {
   }
 
   /// The last [limit] messages of a chat, oldest first; with [topic], of
-  /// that topic of a group split into topics (its id, not the General one).
+  /// that topic of a group split into topics (1 is General: its own words,
+  /// which the group's latest, all topics mixed, may not reach).
   Future<List<TgMessage>> history(String chat,
       {int limit = 30, int? topic}) async {
     final p = peers[chat] ?? (throw StateError('unknown chat $chat'));
     final from = DateTime.fromMillisecondsSinceEpoch(0);
-    final r = await c.call(topic != null && topic != 1
+    final r = await c.call(topic != null
         ? t.MessagesGetReplies(
             peer: p.input,
             msgId: topic,
@@ -361,7 +377,12 @@ class TgAccount {
   }
 
   /// The topics of a group split into them: id to title.
-  Future<Map<int, String>> topics(String chat) async {
+  Future<Map<int, String>> topics(String chat) async =>
+      {for (final x in await forumTopics(chat)) x.id: x.title};
+
+  /// The topics of a group split into them, as Telegram lists them (most
+  /// recently active first), with how each is drawn.
+  Future<List<TgTopic>> forumTopics(String chat) async {
     final p = peers[chat] ?? (throw StateError('unknown chat $chat'));
     final r = await c.call(t.MessagesGetForumTopics(
         peer: p.input,
@@ -369,13 +390,55 @@ class TgAccount {
         offsetId: 0,
         offsetTopic: 0,
         limit: 100));
-    final out = <int, String>{};
+    final out = <TgTopic>[];
     if (r is t.MessagesForumTopics) {
       for (final x in r.topics) {
-        if (x is t.ForumTopic) out[x.id] = x.title;
+        if (x is t.ForumTopic) {
+          out.add(TgTopic(x.id, x.title, x.iconColor, x.iconEmojiId));
+        }
       }
     }
     return out;
+  }
+
+  /// A still picture of the custom emoji [emojiId] (a topic's icon): its
+  /// thumbnail when the emoji is animated, the file itself when it is a still
+  /// image; with the file extension it is. Null when there is none.
+  Future<(Uint8List, String)?> emojiPicture(int emojiId) async {
+    final r = await c.call(
+        t.MessagesGetCustomEmojiDocuments(documentId: [emojiId]));
+    final items = r is t.Vector ? r.items : const <Object?>[];
+    final d = items.whereType<t.Document>().firstOrNull;
+    if (d == null) return null;
+    // A thumbnail already in the answer costs nothing more.
+    for (final s in d.thumbs ?? const <t.PhotoSizeBase>[]) {
+      if (s is t.PhotoCachedSize && s.bytes.isNotEmpty) {
+        return (Uint8List.fromList(s.bytes), 'webp');
+      }
+    }
+    String thumb = '';
+    for (final s in d.thumbs ?? const <t.PhotoSizeBase>[]) {
+      if (s is t.PhotoSize) thumb = s.type;
+    }
+    final still = d.mimeType == 'image/webp' || d.mimeType == 'image/png';
+    if (thumb.isEmpty && !still) return null;
+    final loc = t.InputDocumentFileLocation(
+        id: d.id,
+        accessHash: d.accessHash,
+        fileReference: d.fileReference,
+        thumbSize: thumb.isNotEmpty ? thumb : '');
+    final out = BytesBuilder(copy: false);
+    for (var offset = 0; offset < 4 * 1024 * 1024; offset += 512 * 1024) {
+      final f = await _callOn(d.dcId, t.UploadGetFile(
+          precise: false, cdnSupported: false, location: loc,
+          offset: offset, limit: 512 * 1024));
+      if (f is! t.UploadFile) return null;
+      out.add(f.bytes);
+      if (f.bytes.length < 512 * 1024) break;
+    }
+    final bytes = out.toBytes();
+    if (bytes.isEmpty) return null;
+    return (bytes, thumb.isNotEmpty || d.mimeType == 'image/webp' ? 'webp' : 'png');
   }
 
   Future<void> close() async {
