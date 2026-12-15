@@ -159,18 +159,32 @@ class TgAccount {
     return out;
   }
 
-  /// The last [limit] messages of a chat, oldest first.
-  Future<List<TgMessage>> history(String chat, {int limit = 30}) async {
+  /// The last [limit] messages of a chat, oldest first; with [topic], of
+  /// that topic of a group split into topics (its id, not the General one).
+  Future<List<TgMessage>> history(String chat,
+      {int limit = 30, int? topic}) async {
     final p = peers[chat] ?? (throw StateError('unknown chat $chat'));
-    final r = await c.call(t.MessagesGetHistory(
-        peer: p.input,
-        offsetId: 0,
-        offsetDate: DateTime.fromMillisecondsSinceEpoch(0),
-        addOffset: 0,
-        limit: limit,
-        maxId: 0,
-        minId: 0,
-        hash: 0));
+    final from = DateTime.fromMillisecondsSinceEpoch(0);
+    final r = await c.call(topic != null && topic != 1
+        ? t.MessagesGetReplies(
+            peer: p.input,
+            msgId: topic,
+            offsetId: 0,
+            offsetDate: from,
+            addOffset: 0,
+            limit: limit,
+            maxId: 0,
+            minId: 0,
+            hash: 0)
+        : t.MessagesGetHistory(
+            peer: p.input,
+            offsetId: 0,
+            offsetDate: from,
+            addOffset: 0,
+            limit: limit,
+            maxId: 0,
+            minId: 0,
+            hash: 0));
     final d = r as dynamic;
     peers.learn(List<Object?>.from(d.users as List), List<Object?>.from(d.chats as List));
     return [
