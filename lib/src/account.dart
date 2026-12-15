@@ -516,6 +516,10 @@ class TgAccount {
     }
   }
 
+  /// Message [msg] of [chat] as Telegram has it now (its file references
+  /// fresh), or null.
+  Future<TgMessage?> message(String chat, int msg) => _messageAgain(chat, msg);
+
   /// One message read again (its file references are fresh then).
   Future<TgMessage?> _messageAgain(String chat, int msg) async {
     final p = peers[chat];
