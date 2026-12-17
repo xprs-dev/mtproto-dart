@@ -87,6 +87,7 @@ class TgMessage {
     this.replyTo,
     this.topic,
     this.media,
+    this.mediaText = '',
     this.file,
   });
 
@@ -106,8 +107,15 @@ class TgMessage {
   /// that opened it); null in the General topic and everywhere else.
   final int? topic;
 
-  /// 'photo', 'document', ... when the message carries media.
+  /// What media the message carries, when any: 'photo', 'document',
+  /// 'webpage' (a link's preview: the link is in [text] already), 'geo',
+  /// 'venue', 'contact', 'poll', 'dice', or 'other'.
   final String? media;
+
+  /// Media that is not a file, said in words: a place's coordinates, a
+  /// contact's name and number, a poll's question and answers, a die's
+  /// throw. Empty for a photo, a document, a link's preview and the rest.
+  final String mediaText;
 
   /// The photo or document it carries, when it can be fetched.
   final TgFile? file;
@@ -403,14 +411,59 @@ class TgAccount {
         out: o.out,
         replyTo: _replyId(o.replyTo),
         topic: _topicOf(o.replyTo),
-        media: media == null || media is t.MessageMediaEmpty
-            ? null
-            : media is t.MessageMediaPhoto
-                ? 'photo'
-                : media is t.MessageMediaDocument
-                    ? 'document'
-                    : 'other',
+        media: mediaKind(media),
+        mediaText: mediaWords(media),
         file: _fileOf(chat, o.id, media));
+  }
+
+  /// [TgMessage.media] for a message's media.
+  static String? mediaKind(Object? media) => switch (media) {
+        null || t.MessageMediaEmpty() => null,
+        t.MessageMediaPhoto() => 'photo',
+        t.MessageMediaDocument() => 'document',
+        t.MessageMediaWebPage() => 'webpage',
+        t.MessageMediaVenue() => 'venue',
+        t.MessageMediaGeo() || t.MessageMediaGeoLive() => 'geo',
+        t.MessageMediaContact() => 'contact',
+        t.MessageMediaPoll() => 'poll',
+        t.MessageMediaDice() => 'dice',
+        _ => 'other',
+      };
+
+  /// [TgMessage.mediaText] for a message's media.
+  static String mediaWords(Object? media) {
+    String at(t.GeoPointBase g) => g is t.GeoPoint
+        ? '${g.lat.toStringAsFixed(5)},${g.long.toStringAsFixed(5)}'
+        : '';
+    String words(t.TextWithEntitiesBase x) =>
+        x is t.TextWithEntities ? x.text : '';
+    switch (media) {
+      case t.MessageMediaVenue():
+        return [media.title, media.address, at(media.geo)]
+            .where((s) => s.isNotEmpty)
+            .join(', ');
+      case t.MessageMediaGeo():
+        return at(media.geo);
+      case t.MessageMediaGeoLive():
+        return at(media.geo);
+      case t.MessageMediaContact():
+        return [
+          '${media.firstName} ${media.lastName}'.trim(),
+          media.phoneNumber
+        ].where((s) => s.isNotEmpty).join(', ');
+      case t.MessageMediaPoll():
+        final p = media.poll;
+        if (p is! t.Poll) return '';
+        final answers = [
+          for (final a in p.answers)
+            if (a is t.PollAnswer) words(a.text)
+        ].where((s) => s.isNotEmpty);
+        return [words(p.question), ...answers.map((a) => '- $a')].join('\n');
+      case t.MessageMediaDice():
+        return '${media.emoticon} ${media.value}';
+      default:
+        return '';
+    }
   }
 
   /// The photo size kept for viewing: big enough for a phone's screen,
