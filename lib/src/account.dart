@@ -306,6 +306,19 @@ class TgAccount {
     return id;
   }
 
+  /// This account's reaction on message [msg] of [chat]: [emoji] in place of
+  /// what it had, or none when [emoji] is empty.
+  Future<void> react(String chat, int msg, String emoji) async {
+    final p = peers[chat] ?? (throw StateError('unknown chat $chat'));
+    final r = await c.call(t.MessagesSendReaction(
+        big: false,
+        addToRecent: false,
+        peer: p.input,
+        msgId: msg,
+        reaction: [if (emoji.isNotEmpty) t.ReactionEmoji(emoticon: emoji)]));
+    if (r is t.TlObject) _keeper.feed(r);
+  }
+
   /// Marks a chat read up to [maxId].
   Future<void> markRead(String chat, int maxId) async {
     final p = peers[chat];
