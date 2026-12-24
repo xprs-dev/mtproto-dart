@@ -88,6 +88,8 @@ class TgMessage {
     this.topic,
     this.media,
     this.mediaText = '',
+    this.pageTitle = '',
+    this.pageSummary = '',
     this.file,
   });
 
@@ -116,6 +118,12 @@ class TgMessage {
   /// contact's name and number, a poll's question and answers, a die's
   /// throw. Empty for a photo, a document, a link's preview and the rest.
   final String mediaText;
+
+  /// A link's preview as Telegram made it ([media] 'webpage'): the page's
+  /// title (its site's name when it has none) and what it says of itself.
+  /// Both empty when there is no preview or it is not ready.
+  final String pageTitle;
+  final String pageSummary;
 
   /// The photo or document it carries, when it can be fetched.
   final TgFile? file;
@@ -426,7 +434,21 @@ class TgAccount {
         topic: _topicOf(o.replyTo),
         media: mediaKind(media),
         mediaText: mediaWords(media),
+        pageTitle: pageWords(media).title,
+        pageSummary: pageWords(media).summary,
         file: _fileOf(chat, o.id, media));
+  }
+
+  /// [TgMessage.pageTitle] and [TgMessage.pageSummary] for a message's
+  /// media: what a link's preview says, empty for anything else.
+  static ({String title, String summary}) pageWords(Object? media) {
+    final w = media is t.MessageMediaWebPage ? media.webpage : null;
+    if (w is! t.WebPage) return (title: '', summary: '');
+    final title = (w.title ?? '').trim();
+    return (
+      title: title.isNotEmpty ? title : (w.siteName ?? '').trim(),
+      summary: (w.description ?? '').trim(),
+    );
   }
 
   /// [TgMessage.media] for a message's media.

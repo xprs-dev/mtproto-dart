@@ -38,4 +38,39 @@ void main() {
     expect(TgAccount.mediaKind(null), isNull);
     expect(TgAccount.mediaKind(const t.MessageMediaEmpty()), isNull);
   });
+
+  test('a link preview says its title and summary, a site name for no title',
+      () {
+    t.MessageMediaWebPage of(t.WebPageBase w) => t.MessageMediaWebPage(
+        forceLargeMedia: false,
+        forceSmallMedia: false,
+        manual: false,
+        safe: false,
+        webpage: w);
+    final post = of(const t.WebPage(
+        hasLargeMedia: false,
+        videoCoverPhoto: false,
+        id: 1,
+        url: 'https://x.com/someone/status/1',
+        displayUrl: 'x.com/someone/status/1',
+        hash: 0,
+        siteName: 'X (formerly Twitter)',
+        title: ' Someone (@someone) on X ',
+        description: 'The words of the post.'));
+    expect(TgAccount.pageWords(post),
+        (title: 'Someone (@someone) on X', summary: 'The words of the post.'));
+    final bare = of(const t.WebPage(
+        hasLargeMedia: false,
+        videoCoverPhoto: false,
+        id: 2,
+        url: 'https://example.org/',
+        displayUrl: 'example.org',
+        hash: 0,
+        siteName: 'Example'));
+    expect(TgAccount.pageWords(bare), (title: 'Example', summary: ''));
+    // Not ready yet, and not a preview at all: nothing.
+    expect(TgAccount.pageWords(of(const t.WebPageEmpty(id: 3))),
+        (title: '', summary: ''));
+    expect(TgAccount.pageWords(null), (title: '', summary: ''));
+  });
 }
